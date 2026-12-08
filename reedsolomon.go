@@ -12,6 +12,7 @@ package reedsolomon
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -162,6 +163,27 @@ type Extensions interface {
 	// This allows merging of partial decodings from different sources.
 	// Not all implementations supports this. ErrNotSupported will be returned if not supported.
 	DecodeIdx(dst [][]byte, expectInput []bool, input [][]byte) error
+
+	// ReconstructVerified will recreate missing or corrupted shards,
+	// using caller-supplied trusted SHA-256 digests to identify the bad ones.
+	//
+	// Unlike Reconstruct, which can only recover shards that are nil or
+	// zero-length, this detects shards whose content was silently corrupted
+	// (for instance by bit flips) by comparing each shard against its
+	// expected digest, and treats mismatches as missing.
+	//
+	// The length of "shards" and "digests" must both be equal to TotalShards,
+	// and every digest must be exactly sha256.Size (32) bytes.
+	// You indicate that a shard is missing by setting it to nil or zero-length;
+	// its digest must still be supplied.
+	//
+	// If the total number of missing and corrupted shards exceeds the number
+	// of parity shards, ErrTooManyCorruptShards will be returned.
+	// On any error the input shards are left unmodified.
+	//
+	// On success all shards are present and match their digests,
+	// so Verify will return true on the result.
+	ReconstructVerified(shards [][]byte, digests [][]byte) error
 }
 
 const (
@@ -1830,6 +1852,113 @@ func (r *reedSolomon) reconstruct(shards [][]byte, dataOnly bool, required []boo
 	// Single reconstruction call for all missing shards
 	if outputCount > 0 {
 		r.codeSomeShards(matrixRows[:outputCount], subShards, outputs[:outputCount], shardSize, true)
+	}
+	return nil
+}
+
+// ErrInvalidDigests is returned by ReconstructVerified if the number of
+// digests does not match the number of shards, or if a digest is not
+// exactly sha256.Size bytes long.
+var ErrInvalidDigests = errors.New("invalid shard digests")
+
+// ErrTooManyCorruptShards is returned by ReconstructVerified if the number
+// of missing or corrupted shards exceeds the number of parity shards.
+var ErrTooManyCorruptShards = errors.New("too many corrupt or missing shards")
+
+// ErrDigestMismatch is returned by ReconstructVerified if the reconstructed
+// shards do not match the supplied digests. This indicates that the supplied
+// digests are inconsistent with a valid encoding of the intact shards.
+var ErrDigestMismatch = errors.New("reconstructed shards do not match digests")
+
+// ReconstructVerified will recreate missing or corrupted shards,
+// using caller-supplied trusted SHA-256 digests to identify the bad ones.
+// See the Extensions interface documentation for details.
+func (r *reedSolomon) ReconstructVerified(shards [][]byte, digests [][]byte) error {
+	return reconstructVerified(shards, digests, r.parityShards, r.totalShards, r.Reconstruct)
+}
+
+// reconstructVerified implements ReconstructVerified for all encoder types.
+// reconstruct must be the Reconstruct method of the encoder, which fills in
+// nil or zero-length shards. The caller's shards slice is only modified
+// after the reconstruction has been fully verified against the digests.
+func reconstructVerified(shards, digests [][]byte, parityShards, totalShards int, reconstruct func([][]byte) error) error {
+	if len(shards) != totalShards {
+		return ErrTooFewShards
+	}
+	if len(digests) != totalShards {
+		return errors.Join(ErrInvalidDigests, fmt.Errorf("got %d digests, expected %d", len(digests), totalShards))
+	}
+	for i, digest := range digests {
+		if len(digest) != sha256.Size {
+			return errors.Join(ErrInvalidDigests, fmt.Errorf("digest %d has length %d, expected %d (SHA-256)", i, len(digest), sha256.Size))
+		}
+	}
+	// Check arguments. All present shards must have equal size.
+	if err := checkShards(shards, true); err != nil {
+		return err
+	}
+	size := shardSize(shards)
+
+	// Identify missing and corrupted shards.
+	bad := make([]bool, totalShards)
+	badCount := 0
+	for i, shard := range shards {
+		if len(shard) == 0 {
+			bad[i] = true
+			badCount++
+			continue
+		}
+		sum := sha256.Sum256(shard)
+		if !bytes.Equal(sum[:], digests[i]) {
+			bad[i] = true
+			badCount++
+		}
+	}
+	if badCount == 0 {
+		// All shards present and matching their digests. Nothing to do.
+		return nil
+	}
+	if badCount > parityShards {
+		return errors.Join(ErrTooManyCorruptShards, fmt.Errorf("%d corrupt or missing shards, only %d parity shards", badCount, parityShards))
+	}
+
+	// Reconstruct on a copy, so a failure cannot leave the input
+	// half-reconstructed. Bad shards are detached from the caller's
+	// buffers, so the reconstruction allocates fresh ones.
+	work := make([][]byte, totalShards)
+	copy(work, shards)
+	for i := range work {
+		if bad[i] {
+			work[i] = nil
+		}
+	}
+	if err := reconstruct(work); err != nil {
+		return err
+	}
+
+	// Verify every shard against its digest before touching the input.
+	for i := range work {
+		if len(work[i]) != size {
+			return errors.Join(ErrDigestMismatch, fmt.Errorf("shard %d reconstructed to size %d, expected %d", i, len(work[i]), size))
+		}
+		sum := sha256.Sum256(work[i])
+		if !bytes.Equal(sum[:], digests[i]) {
+			return errors.Join(ErrDigestMismatch, fmt.Errorf("shard %d does not match its digest after reconstruction", i))
+		}
+	}
+
+	// Success: copy the recovered shards back into the caller's slice,
+	// reusing existing buffers where possible.
+	for i := range shards {
+		if !bad[i] {
+			continue
+		}
+		if cap(shards[i]) >= size {
+			shards[i] = shards[i][:size]
+			copy(shards[i], work[i])
+		} else {
+			shards[i] = work[i]
+		}
 	}
 	return nil
 }

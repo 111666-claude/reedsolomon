@@ -397,6 +397,13 @@ func (r *leopardFF16) ReconstructData(shards [][]byte) error {
 	return r.reconstruct(shards, false)
 }
 
+// ReconstructVerified will recreate missing or corrupted shards,
+// using caller-supplied trusted SHA-256 digests to identify the bad ones.
+// See the Extensions interface documentation for details.
+func (r *leopardFF16) ReconstructVerified(shards [][]byte, digests [][]byte) error {
+	return reconstructVerified(shards, digests, r.parityShards, r.totalShards, r.Reconstruct)
+}
+
 func (r *leopardFF16) Verify(shards [][]byte) (bool, error) {
 	if len(shards) != r.totalShards {
 		return false, ErrTooFewShards
